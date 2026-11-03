@@ -4,6 +4,7 @@ import { assertEquals, assertStringIncludes, assertThrows } from "jsr:@std/asser
 import {
   DATABASE_FREE_FILTER,
   databaseHint,
+  testDatabase,
   diagnosticsIn,
   missingFromCache,
   NUGET_ORG,
@@ -289,12 +290,40 @@ Deno.test("diagnosticsIn catches an MSBuild warning that carries no code", () =>
   );
 });
 
-Deno.test("the database hint names the database and the variable the tier reads", () => {
-  const lines = databaseHint({ name: "Widgets", slug: "widgets" }).join("\n");
+Deno.test("the database hint is the run that provisions its own database", () => {
+  assertEquals(databaseHint()[0], "  deno run -A tools/stamp-check.ts --with-database");
+});
 
-  assertStringIncludes(lines, "CREATE DATABASE widgets_test");
-  assertStringIncludes(lines, "Widgets__Db__ConnectionString");
-  assertStringIncludes(lines, "Database=widgets_test");
+Deno.test("testDatabase names one role and database per run and hands both to every consumer", () => {
+  const db = testDatabase({ name: "Widgets", slug: "widgets" }, "ab12cd34", { USER: "sy" });
+
+  assertEquals(db.database, "widgets_ab12cd34_test");
+  assertEquals(db.role, "widgets_ab12cd34_app");
+  assertEquals(db.provision.slice(-4), [
+    "-c",
+    "CREATE ROLE widgets_ab12cd34_app LOGIN PASSWORD 'stampcheck_ab12cd34';",
+    "-c",
+    "CREATE DATABASE widgets_ab12cd34_test OWNER widgets_ab12cd34_app;",
+  ]);
+  assertEquals(db.migrate, {
+    PGHOST: "localhost",
+    PGPORT: "5432",
+    PGDATABASE: "widgets_ab12cd34_test",
+    APP_ROLE: "widgets_ab12cd34_app",
+    SUPERUSER_ROLE: "sy",
+    PGPASSWORD: "stampcheck_ab12cd34",
+  });
+  assertEquals(db.connection, [
+    "Widgets__Db__ConnectionString",
+    "Host=localhost;Port=5432;Database=widgets_ab12cd34_test;Username=widgets_ab12cd34_app;Password=stampcheck_ab12cd34",
+  ]);
+});
+
+Deno.test("testDatabase takes the host, port and superuser psql would", () => {
+  const db = testDatabase({ name: "W", slug: "w" }, "x", { PGHOST: "/tmp", PGPORT: "5433", PGUSER: "admin", USER: "sy" });
+
+  assertEquals([db.migrate.PGHOST, db.migrate.PGPORT, db.migrate.SUPERUSER_ROLE], ["/tmp", "5433", "admin"]);
+  assertStringIncludes(db.connection[1], "Host=/tmp;Port=5433;");
 });
 
 Deno.test("diagnosticsIn reports a build error and ignores a path that reads like one", () => {

@@ -38,6 +38,15 @@
  * nuget.config gains `<dir>` as a source mapped to `Extrode.NativeWeb.*`, and the
  * run fails unless each pin's cache entry records that directory as its source.
  *
+ * `--with-database` runs the integration tier whole. It provisions a database
+ * of its own on the local PostgreSQL (PGHOST, PGPORT and PGUSER as psql reads
+ * them; PGUSER must be able to create roles and databases): a role and a
+ * database named for the slug plus a random suffix, so a rerun never meets an
+ * earlier one. The stamped product's db/migrate.sh applies its migrations, the
+ * same runner CI and a deployment use, and the tier reads the connection string
+ * from `<Name>__Db__ConnectionString`. The run prints the DROP statements for
+ * what it created and does not run them.
+ *
  * This script writes and never deletes. It refuses a destination that already
  * holds anything and names it, because removing someone's directory to make room
  * is not a decision a check should take.
@@ -326,27 +335,80 @@ export async function occupants(destination: string): Promise<string[]> {
 export const DATABASE_FREE_FILTER = "FullyQualifiedName!~Readyz";
 
 /**
- * The commands that make `--with-database` able to pass.
+ * The command that runs the whole tier, printed after a run that excluded a fact.
  *
- * All three lines are needed and an earlier version printed one. The stamped
- * tier resolves its connection string from `<Name>__Db__ConnectionString` and
- * falls back to `Database=<slug>_dev;Username=<slug>_app` with no password
- * (`skeleton/tests/__product__.tests.integration/TestDatabase.cs`), so creating
- * a database under any other name and stopping there leaves the run failing in
- * the same place it failed before. The names and the variable match the
- * `skeleton-stamp` job in ci.yml, which is the one configuration known to work.
+ * It used to be five lines: create a role, create a database, export the
+ * connection string, then run. `--with-database` now does the first three
+ * itself, so the hint is the run and what it needs from the machine.
  */
-export function databaseHint(options: Pick<Options, "name" | "slug">): string[] {
-  const connection = `Host=localhost;Database=${options.slug}_test;` +
-    `Username=${options.slug}_app;Password=local_test_password`;
-
+export function databaseHint(): string[] {
   return [
-    `  psql -v ON_ERROR_STOP=1 \\`,
-    `    -c "CREATE ROLE ${options.slug}_app LOGIN PASSWORD 'local_test_password';" \\`,
-    `    -c "CREATE DATABASE ${options.slug}_test OWNER ${options.slug}_app;"`,
-    `  export ${options.name}__Db__ConnectionString="${connection}"`,
-    `  deno run -A tools/stamp-check.ts --with-database`,
+    "  deno run -A tools/stamp-check.ts --with-database",
+    "It needs a local PostgreSQL where PGUSER (default: you) can create roles and databases.",
   ];
+}
+
+export interface TestDatabase {
+  database: string;
+  role: string;
+  password: string;
+  /** psql arguments that create the role and the database, run against `postgres`. */
+  provision: string[];
+  /** The environment db/migrate.sh reads. */
+  migrate: Record<string, string>;
+  /** `<Name>__Db__ConnectionString` and its value. */
+  connection: [string, string];
+  /** The statements that remove what `provision` created, printed and never run. */
+  cleanup: string;
+}
+
+/**
+ * Everything `--with-database` creates and hands on, from the slug and a suffix.
+ *
+ * The names follow the `skeleton-stamp` job in ci.yml, `<slug>_test` owned by
+ * `<slug>_app`, with the suffix between so each run has its own. The superuser
+ * that migrate.sh needs for extensions is whoever psql connects as.
+ */
+export function testDatabase(
+  options: Pick<Options, "name" | "slug">,
+  suffix: string,
+  env: { PGHOST?: string; PGPORT?: string; PGUSER?: string; USER?: string },
+): TestDatabase {
+  const base = `${options.slug}_${suffix}`;
+  const database = `${base}_test`;
+  const role = `${base}_app`;
+  const password = `stampcheck_${suffix}`;
+  const host = env.PGHOST ?? "localhost";
+  const port = env.PGPORT ?? "5432";
+
+  return {
+    database,
+    role,
+    password,
+    provision: [
+      "-d",
+      "postgres",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-c",
+      `CREATE ROLE ${role} LOGIN PASSWORD '${password}';`,
+      "-c",
+      `CREATE DATABASE ${database} OWNER ${role};`,
+    ],
+    migrate: {
+      PGHOST: host,
+      PGPORT: port,
+      PGDATABASE: database,
+      APP_ROLE: role,
+      SUPERUSER_ROLE: env.PGUSER ?? env.USER ?? "postgres",
+      PGPASSWORD: password,
+    },
+    connection: [
+      `${options.name}__Db__ConnectionString`,
+      `Host=${host};Port=${port};Database=${database};Username=${role};Password=${password}`,
+    ],
+    cleanup: `psql -d postgres -c "DROP DATABASE ${database};" -c "DROP ROLE ${role};"`,
+  };
 }
 
 export interface StepResult {
@@ -445,7 +507,23 @@ async function main(argv: string[]): Promise<number> {
     await Deno.writeTextFile(config, withLocalFeed(await Deno.readTextFile(config), source));
   }
 
-  if (steps[0].code === 0) {
+  const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
+  const database = options.withDatabase ? testDatabase(options, suffix, Deno.env.toObject()) : null;
+
+  if (database !== null && steps.at(-1)?.code === 0) {
+    steps.push(await run(`database ${database.database}`, "psql", database.provision, destination, env));
+
+    if (steps.at(-1)?.code === 0) {
+      steps.push(
+        await run("migrations", "bash", [join("db", "migrate.sh")], destination, {
+          ...env,
+          ...database.migrate,
+        }),
+      );
+    }
+  }
+
+  if (steps.at(-1)?.code === 0) {
     steps.push(
       await run("build", "dotnet", [
         "build",
@@ -510,7 +588,7 @@ async function main(argv: string[]): Promise<number> {
           ...(options.withDatabase ? [] : ["--filter", DATABASE_FREE_FILTER]),
         ],
         destination,
-        env,
+        database === null ? env : { ...env, [database.connection[0]]: database.connection[1] },
       ),
     );
   }
@@ -565,7 +643,12 @@ async function main(argv: string[]): Promise<number> {
     console.log(`\nOne fact was not run: ${DATABASE_FREE_FILTER} excluded it.`);
     console.log("It opens the stamped product's database, which CI creates and a workstation");
     console.log("does not have. To run the whole tier:");
-    console.log(databaseHint(options).join("\n"));
+    console.log(databaseHint().join("\n"));
+  }
+
+  if (database !== null && steps.some((step) => step.label === `database ${database.database}` && step.code === 0)) {
+    console.log(`\nThe run created database ${database.database} and role ${database.role}. To remove them:`);
+    console.log(`  ${database.cleanup}`);
   }
 
   console.log(`\nThe stamped product is at ${destination}. Nothing here removes it.`);
