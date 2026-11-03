@@ -290,18 +290,21 @@ Deno.test("diagnosticsIn catches an MSBuild warning that carries no code", () =>
   );
 });
 
-Deno.test("the database hint is the run that provisions its own database", () => {
-  assertEquals(databaseHint()[0], "  deno run -A tools/stamp-check.ts --with-database");
+Deno.test("the database hint is the run that provisions its own database and what it needs", () => {
+  assertEquals(databaseHint(), [
+    "  deno run -A tools/stamp-check.ts --with-database",
+    "It needs a local PostgreSQL where PGUSER (default: you) can create roles and databases.",
+  ]);
 });
 
 Deno.test("testDatabase names one role and database per run and hands both to every consumer", () => {
-  const db = testDatabase({ name: "Widgets", slug: "widgets" }, "ab12cd34", { USER: "sy" });
+  const db = testDatabase({ name: "Widgets", slug: "widgets" }, "ab12cd34", { USER: "sy" }, "r4nd0m");
 
   assertEquals(db.database, "widgets_ab12cd34_test");
   assertEquals(db.role, "widgets_ab12cd34_app");
   assertEquals(db.provision.slice(-4), [
     "-c",
-    "CREATE ROLE widgets_ab12cd34_app LOGIN PASSWORD 'stampcheck_ab12cd34';",
+    "CREATE ROLE widgets_ab12cd34_app LOGIN PASSWORD 'r4nd0m';",
     "-c",
     "CREATE DATABASE widgets_ab12cd34_test OWNER widgets_ab12cd34_app;",
   ]);
@@ -311,19 +314,34 @@ Deno.test("testDatabase names one role and database per run and hands both to ev
     PGDATABASE: "widgets_ab12cd34_test",
     APP_ROLE: "widgets_ab12cd34_app",
     SUPERUSER_ROLE: "sy",
-    PGPASSWORD: "stampcheck_ab12cd34",
+    PGPASSWORD: "r4nd0m",
   });
   assertEquals(db.connection, [
     "Widgets__Db__ConnectionString",
-    "Host=localhost;Port=5432;Database=widgets_ab12cd34_test;Username=widgets_ab12cd34_app;Password=stampcheck_ab12cd34",
+    "Host=localhost;Port=5432;Database=widgets_ab12cd34_test;Username=widgets_ab12cd34_app;Password=r4nd0m",
   ]);
 });
 
 Deno.test("testDatabase takes the host, port and superuser psql would", () => {
-  const db = testDatabase({ name: "W", slug: "w" }, "x", { PGHOST: "/tmp", PGPORT: "5433", PGUSER: "admin", USER: "sy" });
+  const db = testDatabase({ name: "W", slug: "w" }, "x", { PGHOST: "/tmp", PGPORT: "5433", PGUSER: "admin", USER: "sy" }, "g");
 
   assertEquals([db.migrate.PGHOST, db.migrate.PGPORT, db.migrate.SUPERUSER_ROLE], ["/tmp", "5433", "admin"]);
   assertStringIncludes(db.connection[1], "Host=/tmp;Port=5433;");
+});
+
+Deno.test("testDatabase gives the app role an exported PGPASSWORD, quoted, so migrate.sh's one password serves both", () => {
+  const db = testDatabase({ name: "W", slug: "w" }, "x", { PGPASSWORD: "it's" }, "g");
+
+  assertEquals(db.migrate.PGPASSWORD, "it's");
+  assertEquals(db.provision.at(-3), "CREATE ROLE w_x_app LOGIN PASSWORD 'it''s';");
+});
+
+Deno.test("testDatabase refuses a name PostgreSQL would truncate", () => {
+  assertThrows(() => testDatabase({ name: "W", slug: "w".repeat(50) }, "abcdefgh", {}, "g"), Error, "63-byte");
+});
+
+Deno.test("the removal hint survives a run that created only the role", () => {
+  assertStringIncludes(testDatabase({ name: "W", slug: "w" }, "x", {}, "g").cleanup, "DROP ROLE IF EXISTS w_x_app");
 });
 
 Deno.test("diagnosticsIn reports a build error and ignores a path that reads like one", () => {
