@@ -153,11 +153,15 @@ To check that `skeleton/` still builds before you stamp the product you mean to 
 deno run -A tools/stamp-check.ts
 ```
 
-It stamps into `tmp/`, builds, and runs the stamped unit tier. Add `--with-database` to run the
-integration tier too, once its role and database exist.
+It stamps into `tmp/`, builds against this checkout, and runs the stamped unit tier and every
+integration fact that needs no database. Add `--with-database` to run the whole integration tier:
+it creates a role and database of its own on your local PostgreSQL (PGUSER must be allowed to
+create both), applies the stamped migrations with `db/migrate.sh`, and prints the statements that
+remove them afterwards.
 
-Put the product beside your NativeWeb checkout, as `../probe` does above. The stamped product
-resolves the framework libraries from that sibling by default.
+The stamped product restores the framework libraries from nuget.org by default, so it can live
+anywhere. Put it beside your NativeWeb checkout, as `../probe` does above, only if you want to
+build it against that checkout with `NativeWebUsePackages=false`.
 
 **2. Create the role and database.** Substitute your slug for `probe` throughout.
 
