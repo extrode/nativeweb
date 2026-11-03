@@ -47,6 +47,13 @@
  * from `<Name>__Db__ConnectionString`. The run prints the DROP statements for
  * what it created and does not run them.
  *
+ * migrate.sh hands one PGPASSWORD to both the app role and the superuser, so an
+ * exported PGPASSWORD (the superuser's) becomes the app role's password too,
+ * which is how CI's job works. Without one, the app role gets a random password
+ * and the superuser must connect to PGHOST over TCP without one (trust auth, the
+ * Homebrew and Postgres.app default). A superuser that authenticates only through
+ * ~/.pgpass fails the migrations step: export PGPASSWORD instead.
+ *
  * This script writes and never deletes. It refuses a destination that already
  * holds anything and names it, because removing someone's directory to make room
  * is not a decision a check should take.
@@ -372,12 +379,20 @@ export interface TestDatabase {
 export function testDatabase(
   options: Pick<Options, "name" | "slug">,
   suffix: string,
-  env: { PGHOST?: string; PGPORT?: string; PGUSER?: string; USER?: string },
+  env: { PGHOST?: string; PGPORT?: string; PGUSER?: string; USER?: string; PGPASSWORD?: string },
+  generated: string,
 ): TestDatabase {
   const base = `${options.slug}_${suffix}`;
   const database = `${base}_test`;
   const role = `${base}_app`;
-  const password = `stampcheck_${suffix}`;
+  const password = env.PGPASSWORD ?? generated;
+
+  if (new TextEncoder().encode(database).length > 63) {
+    throw new Error(
+      `--with-database would name a database ${database}, past PostgreSQL's 63-byte identifier ` +
+        "limit, which it truncates while the connection keeps the full name. Use a shorter --slug.",
+    );
+  }
   const host = env.PGHOST ?? "localhost";
   const port = env.PGPORT ?? "5432";
 
@@ -391,7 +406,7 @@ export function testDatabase(
       "-v",
       "ON_ERROR_STOP=1",
       "-c",
-      `CREATE ROLE ${role} LOGIN PASSWORD '${password}';`,
+      `CREATE ROLE ${role} LOGIN PASSWORD '${password.replaceAll("'", "''")}';`,
       "-c",
       `CREATE DATABASE ${database} OWNER ${role};`,
     ],
@@ -407,7 +422,7 @@ export function testDatabase(
       `${options.name}__Db__ConnectionString`,
       `Host=${host};Port=${port};Database=${database};Username=${role};Password=${password}`,
     ],
-    cleanup: `psql -d postgres -c "DROP DATABASE ${database};" -c "DROP ROLE ${role};"`,
+    cleanup: `psql -d postgres -c "DROP DATABASE IF EXISTS ${database};" -c "DROP ROLE IF EXISTS ${role};"`,
   };
 }
 
@@ -508,7 +523,8 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const suffix = crypto.randomUUID().replaceAll("-", "").slice(0, 8);
-  const database = options.withDatabase ? testDatabase(options, suffix, Deno.env.toObject()) : null;
+  const generated = crypto.randomUUID().replaceAll("-", "");
+  const database = options.withDatabase ? testDatabase(options, suffix, Deno.env.toObject(), generated) : null;
 
   if (database !== null && steps.at(-1)?.code === 0) {
     steps.push(await run(`database ${database.database}`, "psql", database.provision, destination, env));
@@ -646,8 +662,10 @@ async function main(argv: string[]): Promise<number> {
     console.log(databaseHint().join("\n"));
   }
 
-  if (database !== null && steps.some((step) => step.label === `database ${database.database}` && step.code === 0)) {
-    console.log(`\nThe run created database ${database.database} and role ${database.role}. To remove them:`);
+  // Whenever the step ran, not only when it passed: the role is created before
+  // the database, so a failed CREATE DATABASE still leaves a role behind.
+  if (database !== null && steps.some((step) => step.label === `database ${database.database}`)) {
+    console.log(`\nThe run created database ${database.database} and role ${database.role}, or tried to. To remove them:`);
     console.log(`  ${database.cleanup}`);
   }
 
