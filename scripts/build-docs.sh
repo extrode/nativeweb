@@ -22,3 +22,7 @@ dotnet run --project "$DOCS/src/Docs" -- "$INPUT" "$OUTPUT" --site-name "$SITE_N
 
 # The build reports any link it dropped. A flat site cannot serve a path into a subdirectory, so
 # those are unlinked to plain text rather than shipped dead -- read the list, it is a free audit.
+
+# GitHub Pages serves the versioned root at this domain (.github/workflows/pages.yml); the file
+# must sit at the root of the uploaded artifact.
+printf 'nativeweb.extrode.com\n' > "$OUTPUT/CNAME"
